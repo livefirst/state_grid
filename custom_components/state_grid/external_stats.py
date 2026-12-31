@@ -39,7 +39,7 @@ from .utils.logger import LOGGER
 from .utils.store import async_load_from_store, async_save_to_store
 
 CHINA = timezone(timedelta(hours=8))
-STORE_KEY = "state_grid.external_stats"
+STORE_KEY = "state_grid.external_stats_v2"
 # 每天最多尝试 3 轮（会话不可用等失败时按 5 分钟轮询间隔重试，别打爆网关）
 MAX_ATTEMPTS_PER_DAY = 3
 # 10 点前不跑：日账单数据上午才更新到位（与原 cron 脚本 12:10 的节奏一致）
