@@ -3,6 +3,7 @@ from datetime import timedelta
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from . import app_supply
+from . import external_stats
 from .data_client import StateGridDataClient
 from .const import DOMAIN
 from .utils.logger import LOGGER
@@ -38,4 +39,11 @@ class StateGridCoordinator(DataUpdateCoordinator):
         push_pending = bool(getattr(self.data_client, "push_pending", False))
         force_refresh = not has_cached_data or push_pending
         await self.data_client.refresh_data(force_refresh=force_refresh)
+        # 外部统计补丁（fork 自用）：把逐日电量写成 00:00 对齐的日点统计，
+        # 新统计实体 state_grid:<户号>，原有传感器与统计零改动。
+        # 任何失败只记日志，不影响主流程。
+        try:
+            await external_stats.async_refresh_daily_statistics(self.hass, self.data_client)
+        except Exception as exc:
+            LOGGER.warning("外部统计写入异常：%s %s", type(exc).__name__, str(exc)[:120])
         return self.data_client.get_door_account()
