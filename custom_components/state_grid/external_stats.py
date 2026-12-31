@@ -155,29 +155,34 @@ async def async_refresh_daily_statistics(hass, client) -> None:
         cons_no = account.get("consNo_dst") or account.get("consNo") or ""
         if not cons_no:
             continue
-        rows = await _fetch_year_rows(client, account, now)
-        stats = _build_stats(rows, cons_no)
-        if not stats:
-            LOGGER.warning("外部统计 %s：没有可用日点，本轮不写", cons_no)
-            continue
-        metadata = StatisticMetaData(
-            has_mean=False,
-            mean_type=StatisticMeanType.NONE,
-            has_sum=True,
-            name="国网日用电 " + cons_no,
-            source=DOMAIN,
-            statistic_id=DOMAIN + ":" + cons_no,
-            unit_class=EnergyConverter.UNIT_CLASS,
-            unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        )
-        async_add_external_statistics(hass, metadata, stats)
-        wrote += 1
-        LOGGER.warning(
-            "外部统计 %s：写入 %d 个日点（%s ~ %s），末点累计 %.2f kWh",
-            metadata.statistic_id, len(stats),
-            stats[0]["start"].strftime("%Y-%m-%d"),
-            stats[-1]["start"].strftime("%Y-%m-%d"),
-            stats[-1]["sum"])
+        try:
+            rows = await _fetch_year_rows(client, account, now)
+            stats = _build_stats(rows, cons_no)
+            if not stats:
+                LOGGER.warning("外部统计 %s：没有可用日点，本轮不写", cons_no)
+                continue
+            metadata = StatisticMetaData(
+                has_mean=False,
+                mean_type=StatisticMeanType.NONE,
+                has_sum=True,
+                name="国网日用电 " + cons_no,
+                source=DOMAIN,
+                statistic_id=DOMAIN + ":" + cons_no,
+                unit_class=EnergyConverter.UNIT_CLASS,
+                unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+            )
+            async_add_external_statistics(hass, metadata, stats)
+            wrote += 1
+            LOGGER.warning(
+                "外部统计 %s：写入 %d 个日点（%s ~ %s），末点累计 %.2f kWh",
+                metadata["statistic_id"], len(stats),
+                stats[0]["start"].strftime("%Y-%m-%d"),
+                stats[-1]["start"].strftime("%Y-%m-%d"),
+                stats[-1]["sum"])
+        except Exception as exc:
+            # 任何一户失败都不影响计数与存档，按当日尝试次数限流，别轰炸网关
+            LOGGER.warning("外部统计 %s 写入失败：%s %s",
+                           cons_no, type(exc).__name__, str(exc)[:120])
     if wrote:
         state["last_full_run"] = today
         state["attempt_date"] = today
