@@ -136,6 +136,39 @@ def _build_stats(rows, cons_no):
     return stats
 
 
+def _build_cost_stats(account):
+    """月账单 -> 电费 StatisticData：point(M 1日 00:00) = 截至月末的累计电费。
+
+    数据来自 refresh_data 已缓存的 year_bill_list（monthEleCost），零额外请求。
+    日账单接口不提供每日电费（thisAmt 恒空），月粒度是接口能给的最细口径。
+    """
+    parsed = []
+    for row in account.get("year_bill_list") or []:
+        m = str(row.get("month") or "")
+        try:
+            cost = float(row.get("monthEleCost"))
+        except (TypeError, ValueError):
+            continue
+        if cost < 0:
+            continue
+        try:
+            d = datetime.strptime(m[:6], "%Y%m")
+        except ValueError:
+            continue
+        parsed.append((d, cost))
+    parsed.sort(key=lambda x: x[0])
+    stats = []
+    acc = 0.0
+    for d, cost in parsed:
+        acc += cost
+        stats.append(StatisticData(
+            start=d.replace(tzinfo=CHINA),
+            state=round(acc, 3),
+            sum=round(acc, 3),
+        ))
+    return stats
+
+
 async def async_refresh_daily_statistics(hass, client) -> None:
     """coordinator 每轮刷新后调用：每天 10 点后首轮做一次全量重写（幂等）。"""
     now = datetime.now(CHINA)
@@ -179,6 +212,26 @@ async def async_refresh_daily_statistics(hass, client) -> None:
                 stats[0]["start"].strftime("%Y-%m-%d"),
                 stats[-1]["start"].strftime("%Y-%m-%d"),
                 stats[-1]["sum"])
+            # 电费统计（月粒度，来自月账单 monthEleCost），与用电统计同批写入
+            cost_stats = _build_cost_stats(account)
+            if cost_stats:
+                cost_metadata = StatisticMetaData(
+                    has_mean=False,
+                    mean_type=StatisticMeanType.NONE,
+                    has_sum=True,
+                    name="国网电费 " + cons_no,
+                    source=DOMAIN,
+                    statistic_id=DOMAIN + ":" + cons_no + "_cost",
+                    unit_class=None,
+                    unit_of_measurement="CNY",
+                )
+                async_add_external_statistics(hass, cost_metadata, cost_stats)
+                LOGGER.warning(
+                    "外部统计 %s：写入 %d 个月费用点（%s ~ %s），末点累计 %.2f 元",
+                    cost_metadata["statistic_id"], len(cost_stats),
+                    cost_stats[0]["start"].strftime("%Y-%m"),
+                    cost_stats[-1]["start"].strftime("%Y-%m"),
+                    cost_stats[-1]["sum"])
         except Exception as exc:
             # 任何一户失败都不影响计数与存档，按当日尝试次数限流，别轰炸网关
             LOGGER.warning("外部统计 %s 写入失败：%s %s",
