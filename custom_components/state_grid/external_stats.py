@@ -25,12 +25,12 @@ from __future__ import annotations
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 
-from homeassistant.const import UnitOfEnergy
-from homeassistant.helpers.statistics import (
+from homeassistant.components.recorder.models import (
     StatisticData,
-    StatisticsMetaData,
-    async_add_external_statistics,
+    StatisticMetaData,
 )
+from homeassistant.components.recorder.statistics import async_add_external_statistics
+from homeassistant.const import UnitOfEnergy
 
 from .const import DOMAIN
 from .utils.logger import LOGGER
@@ -158,7 +158,7 @@ async def async_refresh_daily_statistics(hass, client) -> None:
         if not stats:
             LOGGER.warning("外部统计 %s：没有可用日点，本轮不写", cons_no)
             continue
-        metadata = StatisticsMetaData(
+        metadata = StatisticMetaData(
             has_mean=False,
             has_sum=True,
             name="国网日用电 " + cons_no,
