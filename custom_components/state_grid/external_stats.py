@@ -32,6 +32,7 @@ from homeassistant.components.recorder.models import (
 )
 from homeassistant.components.recorder.statistics import async_add_external_statistics
 from homeassistant.const import UnitOfEnergy
+from homeassistant.util.unit_conversion import EnergyConverter
 
 from .const import DOMAIN
 from .utils.logger import LOGGER
@@ -166,6 +167,7 @@ async def async_refresh_daily_statistics(hass, client) -> None:
             name="国网日用电 " + cons_no,
             source=DOMAIN,
             statistic_id=DOMAIN + ":" + cons_no,
+            unit_class=EnergyConverter.UNIT_CLASS,
             unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         )
         async_add_external_statistics(hass, metadata, stats)
