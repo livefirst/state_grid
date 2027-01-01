@@ -13,3 +13,15 @@ trace/
 .qoder-credits/
 # sidecar 容器已搬去仓库 state_grid_docker；这里剩下的只是本机当时跑的日志/抓取产物
 sidecar/
+
+# 运行期配置与数据不入库（会话 token、户号缓存等都在 HA .storage 里）
+.storage/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.har
+*.cookie
+*.cookies
+.env
+config_entries*
