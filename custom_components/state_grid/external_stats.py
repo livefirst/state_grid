@@ -22,6 +22,7 @@ Recorder 的 purge_keep_days 清掉。
 """
 from __future__ import annotations
 
+import asyncio
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 
@@ -51,35 +52,144 @@ def _fetch_daily(client):
     return getattr(client, "_StateGridDataClient__get_door_daily_bill", None)
 
 
-async def _fetch_year_rows(client, account, now):
-    """拉当年 1/1 到昨天的逐日行：先试一个整年区间，失败/被裁剪就逐月回补。"""
-    fetch = _fetch_daily(client)
-    if fetch is None:
-        LOGGER.warning("外部统计：数据客户端没有日账单接口（集成版本不匹配？），本轮跳过")
+async def _fetch_rows_via_app(hass, cons_no, start, end):
+    """App 会话通道兜底：与 state_grid_backfill 同源（token 直连，不登录）。
+
+    网页通道被裁剪/无会话时，用落盘的 App 设备画像 + 会话 token 直接拉
+    [start, end] 的逐日电量，返回与网页行同形的 [{day, dayElePq}, ...]。
+    """
+    from . import app_api
+
+    # 直接读落盘文件（不走 StateGridStore：app_device 文件的存储版本与
+    # VERSION_STORAGE 不一致，经 Store 加载会返回 None）。与
+    # state_grid_backfill.load_device_doc 同源。
+    import json as _json
+    import os as _os
+
+    def _load_doc():
+        path = _os.path.join(hass.config.config_dir, ".storage", "state_grid.app_device")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = _json.load(f)
+        except Exception as exc:
+            LOGGER.warning("外部统计：读取 state_grid.app_device 失败：%s", str(exc)[:80])
+            return {}
+        return raw.get("data") if isinstance(raw.get("data"), dict) else raw
+
+    doc = await hass.async_add_executor_job(_load_doc) or {}
+    if not isinstance(doc, dict):
+        doc = {}
+    sess = doc.get("session") or {}
+    if not sess.get("token"):
+        LOGGER.warning("外部统计：App 兜底无会话 token（state_grid.app_device 缺失），跳过")
         return []
-    year = now.year
+    # 绕开 AppChannel.__init__ 里的 AppDevice(hass) → Store(hass,...)：
+    # 我们只需要那份已经落盘的画像 + 会话，不需要可写的 Store。
+    dev = app_api.AppDevice.__new__(app_api.AppDevice)
+    dev._store = None
+    dev.doc = doc
+
+    async def _noop_save():
+        return None
+
+    dev.async_save = _noop_save
+    ch = app_api.AppChannel.__new__(app_api.AppChannel)
+    ch.hass = hass
+    ch.account = ""
+    ch.password_md5 = ""
+    ch.device = dev
+    ch.token = str(sess.get("token") or "")
+    ch.user_id = str(sess.get("user_id") or "")
+    ch.province = str(sess.get("province") or "")
+    ch.raw_accounts = [v for v in (sess.get("accounts") or []) if isinstance(v, dict)]
+    ch.accounts = [app_api.AppAccount.from_api(v) for v in ch.raw_accounts]
+    ch.expires_at = int(sess.get("expires_at") or 0)
+    ch.last_error = ""
+    ch.needs_device_sms = False
+    ch._lock = asyncio.Lock()
+
+    left = int(sess.get("expires_at") or 0) - datetime.now(CHINA).timestamp()
+    LOGGER.warning(
+        "外部统计：App 兜底启动（token 剩余 %.1f 天，%d 个户号）",
+        left / 86400.0, len(ch.accounts))
+    merged = {}
+    for a in ch.accounts:
+        a_no = str(getattr(a, "cons_no_src", "") or getattr(a, "cons_no_dst", "") or "")
+        if cons_no and a_no and a_no != str(cons_no):
+            continue
+        resp = await ch.async_daily(a, start, end)
+        rows = ((resp or {}).get("data") or {}).get("sevenEleList") or []
+        for row in rows:
+            day = str(row.get("day") or "")
+            if day:
+                merged[day] = row
+        if not rows:
+            LOGGER.warning(
+                "外部统计：App 兜底 %s 无日点，code=%s data=%s",
+                a_no or "?", (resp or {}).get("code"), str(resp)[:120])
+    return list(merged.values())
+
+
+def _query_range(now):
+    """要拉的历史区间：去年整年 + 今年已过的日子（跨年曲线连续）。
+
+    1 月 1 日时本年段为空，区间正好等于上一年整年——与旧 cron 回填
+    (state_grid_backfill) 的年度口径一致，能源面板年视图依赖它。
+    跨年边界 bug：若只用 now.year 做起始年，1 月 1 日会查出
+    [2027-01-01, 2026-12-31]（start > end），接口静默回空。
+    """
     end = (now - timedelta(days=1)).date()
-    start_str = "%d-01-01" % year
-    end_str = end.strftime("%Y-%m-%d")
-    probe = dict(account)  # 浅拷贝：接口会把结果写进副本的 daily_bill_list，别污染真缓存
-    try:
-        await fetch(probe, year, start_str, end_str)
-    except Exception as exc:
-        LOGGER.warning("外部统计：整年区间拉取失败（%s），改用逐月回补", str(exc)[:80])
-    else:
-        rows = probe.get("daily_bill_list") or []
-        expected = (end - date(year, 1, 1)).days + 2
-        if len(rows) >= expected * 0.8:
+    return date(now.year - 1, 1, 1), end
+
+
+async def _fetch_year_rows(hass, client, account, now):
+    """拉历史区间的逐日行：网页整区间 → 网页逐月 → App 会话兜底（含按年拆分）。"""
+    fetch = _fetch_daily(client)
+    start, end = _query_range(now)
+    expected = (end - start).days + 2
+    cons_no = account.get("consNo_dst") or account.get("consNo") or ""
+    if fetch is not None:
+        probe = dict(account)  # 浅拷贝：接口会把结果写进副本的 daily_bill_list，别污染真缓存
+        try:
+            await fetch(probe, end.year, start.isoformat(), end.isoformat())
+        except Exception as exc:
+            LOGGER.warning("外部统计：整区间拉取失败（%s），改用逐月回补", str(exc)[:80])
+        else:
+            rows = probe.get("daily_bill_list") or []
+            if len(rows) >= expected * 0.5:
+                return rows
+            LOGGER.warning("外部统计：整区间只回了 %d/%d 行，改用逐月回补", len(rows), expected)
+        rows = await _fetch_monthly_rows(client, account, start, end)
+        if len(rows) >= expected * 0.5:
             return rows
-        LOGGER.warning("外部统计：整年区间只回了 %d/%d 行，改用逐月回补", len(rows), expected)
-    return await _fetch_monthly_rows(client, account, year, end)
+        LOGGER.warning("外部统计：网页通道逐月回补也只拿到 %d/%d 行，改用 App 会话兜底",
+                       len(rows), expected)
+    else:
+        LOGGER.warning("外部统计：数据客户端没有日账单接口（集成版本不匹配？），直接走 App 兜底")
+    try:
+        rows = await _fetch_rows_via_app(hass, cons_no, start, end)
+        if len(rows) >= expected * 0.5:
+            return rows
+        # App 通道对超长区间可能静默回空：按自然年拆段重试
+        merged = {}
+        for y in range(start.year, end.year + 1):
+            seg_s = max(start, date(y, 1, 1))
+            seg_e = min(end, date(y, 12, 31))
+            if seg_s > seg_e:
+                continue
+            for row in await _fetch_rows_via_app(hass, cons_no, seg_s, seg_e):
+                merged[str(row.get("day") or "")] = row
+        return list(merged.values())
+    except Exception as exc:
+        LOGGER.warning("外部统计：App 兜底拉取失败（%s）", str(exc)[:80])
+        return []
 
 
-async def _fetch_monthly_rows(client, account, year, end):
+async def _fetch_monthly_rows(client, account, start, end):
     """逐月回补（网页端 proven 的调用形状），按 day 去重合并。"""
     fetch = _fetch_daily(client)
     merged = {}
-    m = date(year, 1, 1)
+    m = date(start.year, start.month, 1)
     while m <= end:
         m_end = date(m.year, m.month, monthrange(m.year, m.month)[1])
         seg_end = min(m_end, end)
@@ -189,7 +299,7 @@ async def async_refresh_daily_statistics(hass, client) -> None:
         if not cons_no:
             continue
         try:
-            rows = await _fetch_year_rows(client, account, now)
+            rows = await _fetch_year_rows(hass, client, account, now)
             stats = _build_stats(rows, cons_no)
             if not stats:
                 LOGGER.warning("外部统计 %s：没有可用日点，本轮不写", cons_no)
